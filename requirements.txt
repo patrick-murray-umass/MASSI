@@ -1,0 +1,10 @@
+numpy
+opencv-contrib-python
+pillow
+python-dotenv
+mediapipe
+torch
+torchvision
+transformers
+websockets
+sounddevice
