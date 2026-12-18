@@ -23,8 +23,8 @@ What it does
   * Eyes: look at whoever is talking (taking turns every 1.5-3 s), break eye contact downward
     every ~5 s for ~2 s while the robot talks and every ~7 s for ~1 s otherwise, never while a
     person is talking.
-  * Body (placeholders in class RobotBody): arm wave for a new interested person, and a head tilt
-    servo that keeps the people in front centred vertically.
+  * Body (class RobotBody, three servos on a PCA9685 board): arm wave for a new interested person, and
+    head tilt + turn servos that follow the people in front so they stay centred in the camera picture.
 
 Window: left = camera over robot screen; right = GPT-Live panel over the attention panel
         (depth map, decision map, per-face table). Drag the dividers to resize.
@@ -44,9 +44,10 @@ Setup (Raspberry Pi 5, Raspberry Pi OS / Debian 13), in a terminal:
     mkdir ~/robot-demo && cd ~/robot-demo
     python3 -m venv --system-site-packages .venv     # so the venv can see the apt picamera2
     source .venv/bin/activate
-    pip install opencv-contrib-python mediapipe torch torchvision transformers websockets sounddevice numpy pillow python-dotenv
+    pip install opencv-contrib-python mediapipe torch torchvision transformers websockets sounddevice numpy pillow python-dotenv adafruit-circuitpython-servokit
     echo "OPENAI_API_KEY=sk-your-key-here" > .env
     python robot_demo.py
+  (the servo board needs I2C switched on: sudo raspi-config -> Interface Options -> I2C)
   On the Pi, consider DEPTH_MIN_INTERVAL_SEC = 0.5 (or DEPTH_ENABLED = False with
   DISTANCE_SOURCE = "geometry"), EYE_FPS = 30, FULLSCREEN_FPS = 20.
 
@@ -262,21 +263,53 @@ WAVE_AFTER_SEC = 1.0            # a new INTERESTED face seen this long (nobody a
                                 # conversation) -> wave at them
 WAVE_COOLDOWN_SEC = 8.0         # at most one wave per this many seconds
 
-# ---- Robot body: arm and head servos (PLACEHOLDERS: fill in class RobotBody for your hardware) ----
-ARM_WAVE_ANGLES = (40, 110, 60, 110, 60, 0)   # arm servo angles (deg) for one wave, played in order
+# ---- Robot body: arm, head tilt and head turn servos (Adafruit ServoKit, PCA9685 board) ----
+SERVO_BOARD_CHANNELS = 16       # 16 for a PCA9685 servo board (8 for the small one)
+SERVO_PULSE_RANGE = None        # e.g. (500, 2500) (microseconds) if 0-180 deg doesn't match what your servos
+                                # really do with the library default (750-2250); None = library default
+ARM_CHANNEL, TILT_CHANNEL, TURN_CHANNEL = 0, 1, 2     # which servo is plugged into which board channel
+ARM_REST, TILT_REST, TURN_REST = 10, 15, 98           # start / rest position, in servo degrees
+ARM_RANGE = (0, 180)            # the program never commands a servo outside its range (servo degrees)
+TILT_RANGE = (15, 40)
+TURN_RANGE = (53, 143)          # 98 +/- 45 to begin with: widen it once you know how far the head can turn
+SERVO_RANGE = {ARM_CHANNEL: ARM_RANGE, TILT_CHANNEL: TILT_RANGE, TURN_CHANNEL: TURN_RANGE}
+TILT_SIGN = 1                   # +1: a BIGGER tilt-servo angle tilts the head UP. -1: it tilts DOWN
+TURN_SIGN = 1                   # +1: a BIGGER turn-servo angle turns the head to the robot's LEFT (as built)
+SERVO_UPDATE_HZ = 50            # a servo thread moves the head this often (smooth, whatever the camera fps)
+SERVO_SMOOTH_SEC = 0.08         # ...smoothing the controller's steps over this long (0 = no smoothing)
+SERVO_MIN_STEP_DEG = 0.3        # a servo is not told to move by less than this (stops idle buzzing)
+RELAX_SERVOS_ON_EXIT = False    # True: let the servos go limp at exit (the head may droop). False: hold rest
+
+ARM_WAVE_ANGLES = (40, 110, 60, 110, 60)      # arm servo angles (deg) for one wave, played in order; the
+                                              # arm then goes back to ARM_REST
 ARM_WAVE_STEP_SEC = 0.25        # time per step of the wave
-HEAD_TRACKING = True            # tilt the head (up/down servo) to keep the people in front centred
-CAMERA_ON_HEAD = True           # True: the camera tilts with the head. False: the camera is fixed in
-                                # the body (then the eyes are corrected for the head angle)
+HEAD_TRACKING = True            # tilt and turn the head to keep the people in front centred
+CAMERA_ON_HEAD = True           # True: the camera tilts and turns with the head. False: the camera is fixed
+                                # in the body (then the eyes are corrected for the head angle)
 CAMERA_VFOV_DEG = 41.0          # the camera's vertical field of view (Camera Module 2 at 16:9: ~41)
-HEAD_PITCH_REST_DEG = 0.0       # straight ahead; + = tilted up
-HEAD_PITCH_LIMITS_DEG = (-20.0, 25.0)
-HEAD_DEADBAND = 0.10            # people within this fraction of half the picture height from the
+CAMERA_HFOV_DEG = None          # horizontal field of view; None = worked out from the vertical one and the
+                                # picture shape (~67 deg for 41 deg at 16:9)
+
+
+def _limits_deg(rest, servo_range, sign):
+    """Servo range -> head angle limits in degrees from the rest position."""
+    a, b = sign * (servo_range[0] - rest), sign * (servo_range[1] - rest)
+    return (float(min(a, b)), float(max(a, b)))
+
+
+# Head angles are in degrees from straight ahead (the rest position).
+# Pitch: + = tilted up.  Yaw: + = turned to the robot's left (towards the right edge of the mirrored picture).
+HEAD_PITCH_REST_DEG = 0.0
+HEAD_PITCH_LIMITS_DEG = _limits_deg(TILT_REST, TILT_RANGE, TILT_SIGN)      # (0, 25) with the defaults
+HEAD_YAW_REST_DEG = 0.0
+HEAD_YAW_LIMITS_DEG = _limits_deg(TURN_REST, TURN_RANGE, TURN_SIGN)        # (-45, 45) with the defaults
+HEAD_DEADBAND = 0.10            # people within this fraction of half the picture (width / height) from the
                                 # centre: the head stays put (no hunting back and forth)
-HEAD_GAIN = 3.0                 # how quickly the head closes the gap (per second)
-HEAD_MAX_SPEED_DPS = 40.0       # top tilt speed, degrees per second
-HEAD_RETURN_AFTER_SEC = 4.0     # nobody in view this long: tilt slowly back to rest
-HEAD_SEND_HZ = 20               # at most this many servo commands per second
+HEAD_GAIN = 1.2                 # how quickly the head closes the gap (per second). Too high = it overshoots
+                                # and wobbles (the camera sees the head's own movement a moment late)
+HEAD_MAX_SPEED_DPS = 40.0       # top head speed, degrees per second (each axis)
+HEAD_RETURN_AFTER_SEC = 4.0     # nobody in view this long: slowly back to rest
+HEAD_RETURN_SPEED_DPS = 15.0    # ...at this speed
 
 # ---- GPT-Live ----
 # Conversation sessions (flow chart): automatic start/stop from what the camera sees
@@ -404,6 +437,10 @@ import sys
 import threading
 import time
 import urllib.request
+try:
+    from adafruit_servokit import ServoKit
+except ImportError:                 # not on the Pi: run without servos (the head angles still show on screen)
+    ServoKit = None
 from collections import Counter
 
 # MediaPipe and transformers try to import TensorFlow if it is installed; a TensorFlow built
@@ -815,6 +852,9 @@ class AttentionSystem:
         self.depth_state = (None, 0.0, 0.0, self.depth.status)
         self.frame_size = (1, 1)
         self.cal = (0.0, 0.0)           # eye-contact calibration offset (yaw, pitch), degrees
+        self.pan_px = 0.0               # how far the head has turned, in picture pixels (set every frame by the
+        self._last_pan_px = 0.0         # vision loop): a turning head moves the whole picture, so it must not
+                                        # look like the people in it are walking sideways
 
     # ----- events -----
     @staticmethod
@@ -849,6 +889,10 @@ class AttentionSystem:
         self.frame_size = (fw, fh)
         self.depth.submit(frame, now)
         self.depth_state = self.depth.get()
+        shift, self._last_pan_px = self.pan_px - self._last_pan_px, self.pan_px
+        if shift:                                   # the head turned: where each face was moves in the picture
+            for tr in self.tracks:
+                tr.box = (tr.box[0] - shift, tr.box[1], tr.box[2], tr.box[3])
         self._associate([] if faces is None else list(faces), now, fw, fh)
         for tr in self.tracks:
             self._update_track(tr, frame, self.depth_state[0], now, dt)
@@ -866,7 +910,7 @@ class AttentionSystem:
             gap = now - tr.last_seen
             if not tr.visible or gap > 0.5:
                 tr.pos_hist.clear()                 # don't measure speed across a gap
-            cx = nb[0] + nb[2] / 2
+            cx = nb[0] + nb[2] / 2 + self.pan_px      # + head turn: position in the room, not in the picture
             tr.pos_hist.append((now, cx, nb[2]))
             keep = max(WALKBY_WINDOW_SEC, WALKBY_RADIAL_WINDOW_SEC)
             while len(tr.pos_hist) > 2 and now - tr.pos_hist[1][0] >= keep:
@@ -2127,30 +2171,102 @@ CONV = ConvState()
 # =====================================================================
 
 class RobotBody:
-    """The robot's motors. PLACEHOLDERS: the methods marked TODO are where the real servo code goes
-    (for example gpiozero's AngularServo, or adafruit-circuitpython-servokit for a PCA9685 board).
-    Everything else in the program only calls these methods."""
+    """The robot's motors: three hobby servos on a PCA9685 board, driven through Adafruit ServoKit.
+    Everything else in the program only calls the methods below.
+
+    The arm moves straight to the angle it is given. The head (tilt + turn) is given a GOAL in degrees
+    from straight ahead; a small thread (SERVO_UPDATE_HZ) glides the head to it, so the head moves
+    smoothly even though new goals only arrive once per camera frame. If the servo board can't be
+    opened the program still runs: the head angles are only simulated."""
 
     def __init__(self):
-        self.head_pitch = HEAD_PITCH_REST_DEG
-        self.arm_angle = 0.0
+        self.kit = None
+        self.lock = threading.RLock()
+        self.running = False
+        self.thread = None
+        self.goal = [HEAD_PITCH_REST_DEG, HEAD_YAW_REST_DEG]   # where the head should be: [pitch, yaw] deg
+        self.cur = list(self.goal)                              # where it is now (smoothed)
+        self.arm_angle = float(ARM_REST)
         self.waving = False
 
-    def start(self):
-        # TODO: open the servo driver here, e.g.
-        #   from gpiozero import AngularServo
-        #   self.head = AngularServo(18, min_angle=-90, max_angle=90)
-        #   self.arm = AngularServo(19, min_angle=0, max_angle=180)
-        print("[robot] body: servo placeholders (no hardware connected)")
+    # ----- low level -----
+    def _write(self, channel, servo_angle):
+        """Send one angle (servo degrees) to one servo, clamped to its allowed range."""
+        lo, hi = SERVO_RANGE[channel]
+        angle = round(min(max(servo_angle, lo), hi), 1)
+        if self.kit is not None:
+            try:
+                with self.lock:
+                    self.kit.servo[channel].angle = angle
+            except Exception as e:
+                print(f"[robot] servo {channel}: {e}")
+        return angle
 
+    @staticmethod
+    def head_servo_angles(pitch, yaw):
+        """Head angles (deg from straight ahead) -> (tilt servo, turn servo) angles."""
+        return TILT_REST + TILT_SIGN * pitch, TURN_REST + TURN_SIGN * yaw
+
+    def start(self):
+        if ServoKit is None:
+            print("[robot] body: adafruit_servokit is not installed: running without servos")
+        else:
+            try:
+                self.kit = ServoKit(channels=SERVO_BOARD_CHANNELS)
+                if SERVO_PULSE_RANGE:
+                    for ch in SERVO_RANGE:
+                        self.kit.servo[ch].set_pulse_width_range(*SERVO_PULSE_RANGE)
+                print("[robot] body: servo board ready")
+            except Exception as e:
+                print(f"[robot] body: can't open the servo board ({e}): running without servos")
+                self.kit = None
+        self.goal = [HEAD_PITCH_REST_DEG, HEAD_YAW_REST_DEG]
+        self.cur = list(self.goal)
+        self.arm_angle = float(ARM_REST)
+        tilt, turn = self.head_servo_angles(*self.cur)
+        self._write(ARM_CHANNEL, ARM_REST)                   # default positions
+        self._write(TILT_CHANNEL, tilt)
+        self._write(TURN_CHANNEL, turn)
+        self.running = True
+        self.thread = threading.Thread(target=self._head_loop, daemon=True)
+        self.thread.start()
+
+    def _head_loop(self):
+        """Glide the head toward its goal and write the two head servos (own thread)."""
+        last = time.monotonic()
+        sent = {}
+        while self.running:
+            time.sleep(1.0 / SERVO_UPDATE_HZ)
+            now = time.monotonic()
+            a = ema_alpha(now - last, SERVO_SMOOTH_SEC)
+            last = now
+            with self.lock:
+                for i in (0, 1):
+                    self.cur[i] += a * (self.goal[i] - self.cur[i])
+                tilt, turn = self.head_servo_angles(*self.cur)
+            for ch, ang in ((TILT_CHANNEL, tilt), (TURN_CHANNEL, turn)):
+                if abs(ang - sent.get(ch, 1e9)) >= SERVO_MIN_STEP_DEG:   # skip tiny changes
+                    sent[ch] = ang
+                    self._write(ch, ang)
+
+    # ----- what the rest of the program uses -----
     def set_head_pitch(self, deg):
-        """Tilt the head: 0 = straight ahead, + = up."""
-        self.head_pitch = deg
-        # TODO: self.head.angle = deg
+        """Tilt the head: 0 = straight ahead, + = up (the goal; the head glides there)."""
+        with self.lock:
+            self.goal[0] = deg
+
+    def set_head_yaw(self, deg):
+        """Turn the head: 0 = straight ahead, + = to the robot's left."""
+        with self.lock:
+            self.goal[1] = deg
+
+    def pose(self):
+        """(pitch, yaw) the head is at right now, in degrees from straight ahead."""
+        with self.lock:
+            return self.cur[0], self.cur[1]
 
     def set_arm(self, deg):
-        self.arm_angle = deg
-        # TODO: self.arm.angle = deg
+        self.arm_angle = self._write(ARM_CHANNEL, deg)
 
     def wave(self, track_id):
         """Wave the arm once (runs in the background so the camera loop never waits)."""
@@ -2165,12 +2281,25 @@ class RobotBody:
                     self.set_arm(angle)
                     time.sleep(ARM_WAVE_STEP_SEC)
             finally:
+                self.set_arm(ARM_REST)
                 self.waving = False
         threading.Thread(target=run, daemon=True).start()
 
     def stop(self):
-        self.set_head_pitch(HEAD_PITCH_REST_DEG)
-        # TODO: relax / detach the servos
+        self.running = False
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
+        tilt, turn = self.head_servo_angles(HEAD_PITCH_REST_DEG, HEAD_YAW_REST_DEG)
+        self._write(ARM_CHANNEL, ARM_REST)                   # everything back to the default positions
+        self._write(TILT_CHANNEL, tilt)
+        self._write(TURN_CHANNEL, turn)
+        if RELAX_SERVOS_ON_EXIT and self.kit is not None:
+            time.sleep(0.8)                                  # let them get there, then let go
+            for ch in SERVO_RANGE:
+                try:
+                    self.kit.servo[ch].angle = None
+                except Exception:
+                    pass
 
 
 BODY = RobotBody()
@@ -2181,54 +2310,117 @@ def on_wave(track_id):
     BODY.wave(track_id)
 
 
-class HeadController:
-    """Tilts the head (up/down servo) so the people in front stay centred vertically: the midpoint
-    between the highest and lowest face when there are several (the eyes still look at whoever
-    is talking). The eyes are aimed relative to the head, so while the head catches up they drift
-    back toward the middle and keep looking at the person, like a person's eyes do."""
+def camera_half_fovs(frame_w, frame_h):
+    """Half the camera's field of view, (horizontal, vertical), in degrees."""
+    half_v = CAMERA_VFOV_DEG / 2
+    if CAMERA_HFOV_DEG:
+        return CAMERA_HFOV_DEG / 2, half_v
+    return math.degrees(math.atan(math.tan(math.radians(half_v)) * frame_w / frame_h)), half_v
 
-    def __init__(self, body):
-        self.body = body
-        self.pitch = HEAD_PITCH_REST_DEG
-        self.last_seen = -1e9
-        self.last_send = (-1e9, None)
+
+def pixel_to_deg(norm, half_fov):
+    """Where something is in the picture (-1 = edge, 0 = middle, +1 = other edge) -> its angle off the
+    camera's axis in degrees. (A pinhole camera: the picture position goes with tan(angle).)"""
+    return math.degrees(math.atan(norm * math.tan(math.radians(half_fov))))
+
+
+def deg_to_pixel(deg, half_fov):
+    """The other way round: an angle off the camera's axis -> picture position (-1 .. +1)."""
+    return math.tan(math.radians(deg)) / math.tan(math.radians(half_fov))
+
+
+class HeadAxis:
+    """One joint of the neck (tilt or turn): deadband, proportional control and a speed limit."""
+
+    def __init__(self, rest, limits):
+        self.rest, self.limits = rest, limits
+        self.angle = rest               # what the head is being asked to do (degrees from straight ahead)
         self.moving = False             # started because people were off-centre: finish centring them
 
-    def update(self, att, now, dt, frame_h):
-        vis = [t for t in att.tracks if t.confirmed and t.visible]
-        people = [t for t in vis if t.cls == "active"] or [t for t in vis if t.cls == "interested"]
-        half = CAMERA_VFOV_DEG / 2
-        target = self.pitch
-        if people:
-            self.last_seen = now
-            ys = [((t.box[1] + 0.4 * t.box[3]) / frame_h) * 2 - 1 for t in people]   # -1 top .. +1 bottom
-            mid = (min(ys) + max(ys)) / 2
-            # face above the centre (mid < 0) -> tilt up. With the camera on the head the picture moves
-            # with it, so this is a correction from where the head is now; otherwise an absolute angle.
-            want = (self.pitch if CAMERA_ON_HEAD else HEAD_PITCH_REST_DEG) - mid * half
-            err = abs(want - self.pitch)
-            if err > HEAD_DEADBAND * half:          # far enough off-centre: start moving...
+    def update(self, want, half_fov, dt, go_rest=False):
+        """want = the head angle that would put the people in the middle (None = nobody to follow)."""
+        target, speed = self.angle, HEAD_MAX_SPEED_DPS
+        if want is not None:
+            err = abs(want - self.angle)
+            if err > HEAD_DEADBAND * half_fov:               # far enough off-centre: start moving...
                 self.moving = True
-            elif err < 0.25 * HEAD_DEADBAND * half:  # ...and keep going until they're centred
+            elif err < 0.25 * HEAD_DEADBAND * half_fov:      # ...and keep going until they're centred
                 self.moving = False
             if self.moving:
                 target = want
-        elif now - self.last_seen > HEAD_RETURN_AFTER_SEC:
-            target = HEAD_PITCH_REST_DEG
-        target = min(max(target, HEAD_PITCH_LIMITS_DEG[0]), HEAD_PITCH_LIMITS_DEG[1])
-        step = HEAD_GAIN * (target - self.pitch) * dt
-        lim = HEAD_MAX_SPEED_DPS * dt
-        self.pitch += max(-lim, min(lim, step))
-        t_last, sent = self.last_send
-        if (sent is None or abs(self.pitch - sent) >= 0.3) and now - t_last >= 1.0 / HEAD_SEND_HZ:
-            self.body.set_head_pitch(round(self.pitch, 1))
-            self.last_send = (now, self.pitch)
-        return self.pitch
+        else:
+            self.moving = False
+            if go_rest:
+                target, speed = self.rest, HEAD_RETURN_SPEED_DPS
+        target = min(max(target, self.limits[0]), self.limits[1])
+        step = HEAD_GAIN * (target - self.angle) * dt        # close a fraction of the gap each frame...
+        lim = speed * dt                                     # ...but never faster than the speed limit
+        self.angle += max(-lim, min(lim, step))
+        return self.angle
 
-    def eye_offset(self):
-        """Vertical correction for the eyes' aim (in their -1..1 units): none when the camera tilts
-        with the head; otherwise the head angle, so the eyes stay on the person as the head turns."""
-        return 0.0 if CAMERA_ON_HEAD else self.pitch / (CAMERA_VFOV_DEG / 2)
+
+class HeadController:
+    """Tilts and turns the head so the people in front stay centred in the picture: the middle between
+    the highest and lowest (and leftmost and rightmost) face when there are several (the eyes still
+    look at whoever is talking). The eyes are aimed relative to the head, so while the head catches up
+    they drift back toward the middle and keep looking at the person, like a person's eyes do.
+
+    How the picture becomes servo angles (camera on the head):
+      1. where is the face in the picture?  -1 .. +1 from the centre, in each direction
+      2. how many degrees off the camera's axis is that?  (pixel_to_deg, from the field of view)
+      3. the head angle that would centre it = where the head is now + that offset
+      4. move a fraction of the way there each frame (HEAD_GAIN), at most HEAD_MAX_SPEED_DPS
+    Because the camera moves with the head, the face drifts toward the middle as the head moves, and
+    the movement stops by itself. The RobotBody turns head degrees into servo angles."""
+
+    def __init__(self, body):
+        self.body = body
+        self.pitch_axis = HeadAxis(HEAD_PITCH_REST_DEG, HEAD_PITCH_LIMITS_DEG)
+        self.yaw_axis = HeadAxis(HEAD_YAW_REST_DEG, HEAD_YAW_LIMITS_DEG)
+        self.pitch, self.yaw = HEAD_PITCH_REST_DEG, HEAD_YAW_REST_DEG
+        self.last_seen = -1e9
+
+    def update(self, att, now, dt, frame_w, frame_h):
+        """Returns (pitch, yaw): the head angles now being asked for, degrees from straight ahead."""
+        vis = [t for t in att.tracks if t.confirmed and t.visible]
+        people = [t for t in vis if t.cls == "active"] or [t for t in vis if t.cls == "interested"]
+        half_h, half_v = camera_half_fovs(frame_w, frame_h)
+        want_pitch = want_yaw = None
+        if people:
+            self.last_seen = now
+            # picture positions of the faces. The picture is mirrored, so +x = the robot's LEFT.
+            xs = [((t.box[0] + t.box[2] / 2) / frame_w) * 2 - 1 for t in people]     # -1 left .. +1 right
+            ys = [((t.box[1] + 0.4 * t.box[3]) / frame_h) * 2 - 1 for t in people]   # -1 top .. +1 bottom
+            mid_x, mid_y = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+            # camera on the head: the picture moves with it, so this is a correction from where the head is
+            # now. Camera fixed in the body: the face's angle is an absolute head angle.
+            pitch_now, yaw_now = self.body.pose() if CAMERA_ON_HEAD else (HEAD_PITCH_REST_DEG, HEAD_YAW_REST_DEG)
+            want_yaw = yaw_now + pixel_to_deg(mid_x, half_h)         # face on the right of the picture -> turn left
+            want_pitch = pitch_now - pixel_to_deg(mid_y, half_v)     # face above the middle -> tilt up
+        go_rest = not people and now - self.last_seen > HEAD_RETURN_AFTER_SEC
+        self.pitch = self.pitch_axis.update(want_pitch, half_v, dt, go_rest)
+        self.yaw = self.yaw_axis.update(want_yaw, half_h, dt, go_rest)
+        self.body.set_head_pitch(round(self.pitch, 2))
+        self.body.set_head_yaw(round(self.yaw, 2))
+        return self.pitch, self.yaw
+
+    def pan_px(self, frame_w, frame_h):
+        """How far the head is turned from straight ahead, in picture pixels (0 if the camera doesn't turn with
+        it). The attention system adds this to face positions so a turning head isn't mistaken for a walking
+        person."""
+        if not (HEAD_TRACKING and CAMERA_ON_HEAD):
+            return 0.0
+        half_h, _ = camera_half_fovs(frame_w, frame_h)
+        return deg_to_pixel(self.body.pose()[1], half_h) * frame_w / 2
+
+    def eye_offset(self, frame_w, frame_h):
+        """Correction for the eyes' aim (in their -1..1 units): none when the camera moves with the head;
+        otherwise the head angles, so the eyes stay on the person as the head moves."""
+        if CAMERA_ON_HEAD:
+            return np.zeros(2)
+        half_h, half_v = camera_half_fovs(frame_w, frame_h)
+        pitch, yaw = self.body.pose()
+        return np.array([-deg_to_pixel(yaw, half_h), deg_to_pixel(pitch, half_v)])
 
 
 def track_pos(tr, frame_w, frame_h):
@@ -2484,7 +2676,8 @@ def draw_robot_status(img, beh, session_text):
     n, m = beh["counts"]
     items.append((f"in view {n}, active {m}, interested {beh['n_interested']}", (230, 230, 230), (70, 70, 70)))
     if "head_pitch" in beh:
-        items.append((f"head tilt {beh['head_pitch']:+.0f} deg", (230, 230, 230), (70, 70, 70)))
+        items.append((f"head tilt {beh['head_pitch']:+.0f}, turn {beh.get('head_yaw', 0.0):+.0f} deg",
+                      (230, 230, 230), (70, 70, 70)))
     y = 30
     for text, fg, bg in items:
         (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
@@ -2612,10 +2805,11 @@ class VisionWorker(threading.Thread):
                 fh, fw = frame.shape[:2]
 
                 face = detector.detect(frame, dt)
+                attention.pan_px = head.pan_px(fw, fh)     # a turning head isn't a person walking sideways
                 attention.update(frame, detector.all_faces, wall, dt)
                 beh = behavior.update(attention, wall, fw, fh, self.convo)
                 if HEAD_TRACKING:
-                    beh["head_pitch"] = head.update(attention, wall, dt, fh)
+                    beh["head_pitch"], beh["head_yaw"] = head.update(attention, wall, dt, fw, fh)
                 face_pos = face["pos"] if face is not None else None
                 main = attention.main_track()
                 contact = main is not None and main.eye_contact
@@ -2643,7 +2837,7 @@ class VisionWorker(threading.Thread):
                 if beh["look"] is not None:
                     target = beh["look"]
                 if HEAD_TRACKING:                               # aim the eyes relative to the head
-                    target = np.array([target[0], target[1] + head.eye_offset()])
+                    target = np.asarray(target, dtype=float) + head.eye_offset(fw, fh)
                 self.anim.set(target, contact, "happy" if beh["happy"] else None)
 
                 if not self.render_panels:        # hidden behind the full-window screen: skip drawing
